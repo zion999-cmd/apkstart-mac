@@ -74,8 +74,9 @@ node bin/apkstart.js assoc on
 ```
 doctor                        环境自检（先跑这个）
 init [--force] [--image X]    创建专用 AVD
+tune [--restart]              把性能调优写进 AVD 配置
 up [--cold]                   启动模拟器
-down                          关闭模拟器
+down [--force]                关闭模拟器（默认等快照存完；--force 不存）
 status                        运行时状态
 
 install <a.apk> [更多.apk]    安装并生成 .app
@@ -175,6 +176,56 @@ assoc [on|off]                .apk 文件关联
 
 ---
 
+## 性能
+
+模拟器慢的成因有三种，修法完全不同，所以第一步永远是**量**，不是调：
+
+```bash
+node test/bench.js                 # 量一次，看 p50/p95/Janky 和停顿来源
+node test/ab.js                    # A/B 对照（两组配置各测 3 轮取中位数）
+node test/sweep.js                 # 一次扫一组配置
+```
+
+指标取自 Android 自己的 `gfxinfo`（应用真实渲染耗时）。三种成因怎么区分：
+
+| 现象 | 说明 | 查法 |
+|---|---|---|
+| 一直卡、帧率低 | GPU 走了软件渲染 | `adb shell dumpsys SurfaceFlinger \| grep GLES` → 出现 `SwiftShader` 就是软件渲染 |
+| 完全没有加速 | 加速器没生效 | `emulator -accel-check`（退出码 0 = 可用） |
+| 周期性长停顿 | 资源不足：核不够 / 宿主换页 | 看 `SlowDraw` / `MissedVsync` 计数 + 宿主 `vm_stat` |
+
+本机实测（Intel i9-9880H / AMD 5500M / macOS 14，3 轮取中位数）：
+
+| 配置 | Janky | p50 | p95 | SlowDraw |
+|---|---|---|---|---|
+| avdmanager 默认（4 核 / 16bit / heap 32M） | 17.3% | 22ms | 53ms | 26 |
+| **调优后（8 核 / 32bit / heap 256M）** | **1.7%** | **18ms** | **28ms** | **3** |
+
+两条实测结论：
+
+1. **核数是最大的单点。** `avdmanager` 默认只给 4 核，而 Android 自己就要
+   吃掉 SurfaceFlinger + system_server + App UI + RenderThread 好几个线程，
+   4 核编不动就排队。给到物理核数后卡顿帧掉了一个数量级。
+   （`apkstart tune` 按宿主物理核数自动选，上限 8。）
+2. **加内存反而更卡。** 4G 比 2G 的卡顿率更高 —— 不是 guest 不需要内存，
+   而是宿主空闲内存不够时会把 qemu 的 guest RAM 换出去，一次换页就是几百毫秒的
+   停顿。所以默认保持 2G，宿主内存充裕再自己加。
+3. **`hw.lcd.depth=16` → `32`** 也贡献了一部分（16bit 面板要额外做抖动/转换）。
+
+### 开机从 40 秒降到 4.5 秒
+
+这件事比帧率更容易被误判成「性能差」：模拟器退出时会写一份快照（含整份 guest RAM），
+存在 `snapshots/default_boot`。从快照恢复只要 **4.5s**，冷启动要 **40s**。
+
+早期版本的 `shutdown()` 只等 5 秒就 `SIGKILL`，快照经常写不完 → 每次开机都退回冷启动。
+现在默认耐心等到进程真正退出（上限 90s），只有超时才强杀，并且会明确告诉你快照有没有存上。
+
+想跳过快照换一次干净的冷启动：`apkstart up --cold`；
+想不存快照立刻关掉：`apkstart down --force`。
+
+> 面板方向切换必须重启模拟器（约 40s 冷启动），这是上游同样付出的代价。
+> 同方向的应用之间切换是秒开（走快照恢复）。
+
 ## 目录结构
 
 ```
@@ -196,6 +247,8 @@ lib/
   ui.js               终端输出、进度、通知、跑命令
 test/
   run.js              单元测试（不需要模拟器）
+  bench.js            性能基准（gfxinfo 帧统计）
+  ab.js / sweep.js    性能 A/B 对照与配置扫描
   fixtures/           从源码重建测试 APK 的脚本（aapt2+javac+d8+apksigner）
 ```
 
@@ -209,6 +262,8 @@ test/
 
 ```bash
 node test/run.js                                  # 单元测试（29 项）
+node test/bench.js                                # 性能基准
+node test/ab.js                                   # 性能 A/B 对照
 ./test/fixtures/build-demo-apk.sh                 # 造一个真能跑起来的测试 APK
 ./test/fixtures/build-demo-apk.sh --landscape     # 横屏版（测面板切换）
 ```

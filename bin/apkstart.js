@@ -147,14 +147,59 @@ async function cmdUp(flags) {
   return 0;
 }
 
-async function cmdDown() {
-  const sp = ui.spinner('关闭模拟器');
-  const r = await runtime.shutdown();
+async function cmdDown(flags) {
+  const sp = ui.spinner(flags.force ? '强制关闭模拟器（不保存快照）' : '关闭模拟器（保存快照）');
+  const r = await runtime.shutdown({ force: Boolean(flags.force) });
   sp.done();
   if (!r.killed) {
     ui.info('模拟器本来就没在跑');
+    return 0;
+  }
+  if (r.snapshotSaved) {
+    ui.ok(`已关闭（${((r.ms || 0) / 1000).toFixed(1)}s），快照已保存，下次开机约 5 秒`);
   } else {
-    ui.ok('已关闭');
+    ui.warn('已强制关闭，快照未保存 —— 下次开机要冷启动（约 40 秒）');
+  }
+  return 0;
+}
+
+/**
+ * 把 AVD 性能调优写进配置。给「已经 init 过」的用户用。
+ */
+async function cmdTune(flags) {
+  const settings = store.load().settings;
+  const name = settings.avdName;
+  if (!runtime.exists(name)) {
+    ui.bad(`AVD「${name}」还不存在，先跑 apkstart init`);
+    return 1;
+  }
+  const r = runtime.applyTuning(name, settings);
+  ui.title('AVD 调优');
+  const keys = Object.keys(r.changed);
+  if (!keys.length) {
+    ui.ok('配置已经是最优值，无需改动');
+  } else {
+    for (const k of keys) {
+      ui.detail(`${k}: ${r.changed[k].from ?? '(未设置)'} → ${ui.c.green(r.changed[k].to)}`);
+    }
+  }
+  const running = await runtime.isRunning();
+  if (running.running) {
+    if (flags.restart) {
+      const sp = ui.spinner('重启模拟器');
+      await runtime.shutdown({});
+      const b = await runtime.boot({ cold: true, onTick: (m) => sp.set(m) });
+      sp.done();
+      if (!b.ok) {
+        ui.bad(b.error);
+        return 1;
+      }
+      ui.ok(`已重启（${(b.ms / 1000).toFixed(1)}s），新配置已生效`);
+    } else {
+      ui.warn('模拟器正在运行，这些配置要重启才生效：apkstart tune --restart');
+    }
+  } else {
+    ui.ok('下次 apkstart up 生效');
   }
   return 0;
 }
@@ -453,7 +498,8 @@ function help() {
   doctor                       检查环境（先跑这个）
   init [--force] [--image X]   创建专用 AVD（apkstart 专用，不动你已有的 AVD）
   up [--cold]                  启动模拟器
-  down                         关闭模拟器
+  down [--force]               关闭模拟器（默认等快照存完，--force 不存）
+  tune [--restart]             把性能调优写进 AVD 配置
   status                       看运行时状态
 
   install <a.apk> [更多.apk]   安装 APK 并生成 .app 启动器
@@ -508,7 +554,9 @@ async function main() {
     case 'down':
     case 'stop':
     case 'kill':
-      return cmdDown();
+      return cmdDown(flags);
+    case 'tune':
+      return cmdTune(flags);
     case 'status':
     case 'st':
       return cmdStatus();
