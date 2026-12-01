@@ -1,0 +1,28 @@
+{
+  "name": "apkstart-mac",
+  "version": "0.1.0",
+  "description": "macOS 上的 APK 双击安装器 —— 复用本机 Android SDK，把 APK 变成可双击启动的 .app",
+  "main": "lib/index.js",
+  "bin": {
+    "apkstart": "bin/apkstart.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin"
+  ],
+  "license": "MIT",
+  "private": true,
+  "keywords": [
+    "apk",
+    "android",
+    "emulator",
+    "macos",
+    "adb"
+  ],
+  "scripts": {
+    "doctor": "node bin/apkstart.js doctor",
+    "test": "node test/run.js"
+  }
+}
