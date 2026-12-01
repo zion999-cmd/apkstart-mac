@@ -44,28 +44,125 @@ apkstart doctor
 
 ## 快速开始
 
+前提：**不需要 `npm install`** —— 零第三方依赖，只要 Node ≥ 18 和一套 Android SDK。
+
 ```bash
-# 0. 自检（先跑这个）
+cd /Users/bx/Workspace/apkstart-mac
+
+# 0. 自检（先跑这个）—— 会逐项检查 SDK / adb / emulator / avdmanager /
+#    aapt2 / 系统镜像 / HVF 加速 / AVD / sips+iconutil，缺哪项直接告诉你装什么
 node bin/apkstart.js doctor
 
-# 1. 建一个 apkstart 专用的 AVD（竖屏 720x1280 @320dpi）
+# 1. 建一个 apkstart 专用的 AVD（竖屏 720x1280 @320dpi，约 10 秒）
+#    不会动你在 Android Studio 里已有的 AVD
 node bin/apkstart.js init
 
 # 2. 装一个 APK —— 会解析清单、对齐面板方向、adb install、
 #    把 APK 里的图标转成 .icns、生成 .app 到 ~/Applications/ApkStart/
 node bin/apkstart.js install ~/Downloads/某应用.apk
-
-# 3. 之后就可以在 Finder / Launchpad 里双击那个 .app 了
 ```
 
-想要「双击 .apk 就开始装」：
+装完的输出长这样：
+
+```
+✔ ApkStart Demo  (com.apkstart.demo)
+  入口      com.apkstart.demo/com.apkstart.demo.MainActivity
+  方向      portrait (portrait)
+  图标      ~/.apkstart/icons/com.apkstart.demo.icns（从 APK 提取）
+  快捷方式  ~/Applications/ApkStart/ApkStart Demo.app
+  启动器形态 applet
+```
+
+**之后就完全不用命令行了** —— 去 `~/Applications/ApkStart/` 或 Launchpad 里双击那个 `.app`。
+
+### 把 `apkstart` 变成命令（强烈建议）
+
+否则每次都得写全 `node bin/apkstart.js`。二选一：
 
 ```bash
-node bin/apkstart.js assoc on
+# 方式一：npm link（全局注册，任意目录可用）
+cd /Users/bx/Workspace/apkstart-mac && npm link
+
+# 方式二：alias（不想动全局）
+# 注意用绝对路径，且要 source 一下
+echo "alias apkstart='node /Users/bx/Workspace/apkstart-mac/bin/apkstart.js'" >> ~/.zshrc
+source ~/.zshrc
+```
+
+之后就是 `apkstart status`、`apkstart install x.apk`。下文所有命令都按 `apkstart` 写。
+
+### 日常用法
+
+```bash
+apkstart list            # 装了哪些
+apkstart open 微信        # 按名字打开（模糊匹配，也可以给包名）
+apkstart uninstall 微信   # 卸载（删 .app + 模拟器里的包）
+apkstart status          # 运行时状态
+
+apkstart up              # 手动启动模拟器（有快照约 4.5 秒，冷启约 32 秒）
+apkstart down            # 关闭（默认等快照存完）
+apkstart tune            # 把性能调优重新写进 AVD
+```
+
+### 双击 .apk 就开始装
+
+```bash
+apkstart assoc on
 ```
 
 装了 [`duti`](https://github.com/agrmohit/duti) 的话会自动设成默认打开方式；没装就手动：
 右键任意 `.apk` → 显示简介 → 打开方式 → 选「ApkStart Installer」→ **全部更改**。
+
+> 实现上有个坑：Finder 打开文档走的是 **Apple Event（`odoc`）**，不是命令行参数。
+> 用 shell 脚本做可执行文件的 bundle 收不到 `$1`（第一次就是这么做，日志里永远是空路径）。
+> 只有 AppleScript applet 有 `on open (theFiles)` 处理器，所以安装器必须用 `osacompile` 生成。
+
+### 模拟器需要手动管吗
+
+**不需要。** 双击 `.app` 时如果模拟器没开，会自动拉起来（有快照 4.5 秒，冷启约 32 秒），
+期间会弹系统通知告诉你「正在启动 Android 运行时」，而不是让你对着空屏幕等。
+
+模拟器窗口是它自己的窗口 —— 会出现在 Dock 里，标题是 `Android Emulator - apkstart:5554`，
+**不是应用名**。这是 macOS 没有 `SetParent` 的代价，详见下面的「和上游的关键区别」。
+
+---
+
+## 出问题了看这里
+
+```bash
+apkstart doctor                  # 环境问题先跑这个
+apkstart log --n 100             # 模拟器日志
+cat ~/.apkstart/logs/open.log    # 双击 .app 没反应 → 看这个
+cat ~/.apkstart/logs/install.log # 双击 .apk 没装成功 → 看这个
+```
+
+`open.log` 会逐条记录 `open <包名>` 和 `ok` / `error <原因>`，是排查「双击没反应」最快的地方。
+（`.app` 启动时没有终端，所以所有输出只能进日志 + 系统通知。）
+
+| 症状 | 原因 | 怎么办 |
+|---|---|---|
+| 双击 .app 没反应 | 看 `open.log` | 日志里有 `error` 就照原因修 |
+| Dock 图标是通用的 exec 图标 | 用了 `--script-mode` | 重装去掉这个参数，会走 applet |
+| 应用图标很糊 | APK 里的图本身就小（48~96px） | 素材限制，不是转换问题 |
+| 装完应用是竖屏图标但窗口是横的 | 面板方向没切 | `apkstart info <包名>` 看 `orientationKind` |
+| 报「端口 5554 一直被占用」 | 上次残留的模拟器 | `apkstart down`（会等快照存完） |
+| 切方向要等 40 秒 | 改面板必须重启模拟器 | 同方向的应用之间切换是秒开 |
+
+---
+
+## 数据在哪
+
+| 内容 | 位置 | 备注 |
+|---|---|---|
+| 已装应用清单 | `~/.apkstart/apps.json` | 人眼可读，出问题能直接手改 |
+| 图标（.icns） | `~/.apkstart/icons/` | |
+| 日志 | `~/.apkstart/logs/` | `open.log` / `install.log` / `emulator.log` |
+| 快捷方式（.app） | `~/Applications/ApkStart/` | 可被 Launchpad 索引 |
+| 模拟器 | `~/.android/avd/apkstart.avd/` | 和 Android Studio 的 AVD 分开 |
+
+删掉程序目录（甚至整个项目目录）**不会丢已装应用** —— 状态都在 `~/.apkstart`。
+但 `.app` 里的 `launch.sh` 指向了 `bin/apkstart.js` 的绝对路径，所以真要删/挪项目目录，
+先 `apkstart uninstall`，或者重新 `install` 一遍让路径更新。
 
 ---
 
@@ -86,12 +183,25 @@ install <a.apk> [更多.apk]    安装并生成 .app
     --no-aapt2                不给 aapt2 参与解析（纯 JS 路径）
 
 open <包名|应用名>            打开已装应用
-list                          列出已装应用
+list   (ls)                   列出已装应用
 info <包名|应用名>            详细信息
 uninstall <包名|应用名>       卸载（删 .app + 模拟器里的包）
 log [--n 200]                 模拟器日志
 settings [键 [值]]            看/改设置
-assoc [on|off]                .apk 文件关联
+
+assoc [on|off]                .apk 文件关联（双击 APK 就开始装）
+
+capture status                抓包状态
+capture check <apk>           这个包能不能靠用户 CA 抓到
+capture pcap [file]           用 emulator 自带 tcpdump 抓 pcap（零安装）
+capture hosts <pcap>          从 pcap 提取域名
+capture on [--port 8080]      让模拟器走 mitmproxy
+capture ca [system]           装 mitmproxy CA 证书
+capture root                  adb root
+capture off                   关掉代理
+
+__open <包名>                 内部命令，.app 启动器调用
+__install-file <apk>          内部命令，文件关联的安装器调用
 ```
 
 ---
