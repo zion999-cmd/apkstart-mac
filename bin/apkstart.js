@@ -18,6 +18,8 @@ const runtime = require('../lib/runtime');
 const doctor = require('../lib/doctor');
 const ops = require('../lib/ops');
 const assoc = require('../lib/assoc');
+const capture = require('../lib/capture');
+const apk = require('../lib/apk');
 const appbundle = require('../lib/appbundle');
 const icon = require('../lib/icon');
 
@@ -381,6 +383,184 @@ async function cmdSettings(flags, pos) {
 }
 
 /**
+ * 流量捕获。
+ */
+async function cmdCapture(flags, pos) {
+  const action = (pos[0] || 'status').toLowerCase();
+  const serial = `emulator-${store.load().settings.port}`;
+
+  if (action === 'status') {
+    const st = await capture.status();
+    ui.title('流量捕获状态');
+    ui.out(`  模拟器      ${st.emulatorRunning ? ui.c.green('在跑 ' + st.serial) : ui.c.dim('未启动')}`);
+    ui.out(`  mitmproxy   ${st.mitmproxy ? ui.c.green(`${st.mitmproxy.version}`) : ui.c.dim('未安装')}`);
+    ui.out(`  代理        ${st.proxy ? (st.proxy.includes(':0') || !st.proxy ? ui.c.dim('未启用') : ui.c.green(st.proxy)) : ui.c.dim('-')}`);
+    ui.out(`  CA 证书     ${st.caPem ? ui.c.green(st.caPem) : ui.c.dim('还没生成（启动一次 mitmdump 就会生成）')}`);
+    ui.out(`  Frida       ${st.frida ? ui.c.green(st.frida) : ui.c.dim('未安装')}`);
+    if (!st.mitmproxy) {
+      ui.out('');
+      ui.detail('装 mitmproxy：brew install mitmproxy');
+      ui.detail('没有它也可以先看「连了哪些域名」：apkstart capture pcap /tmp/a.pcap');
+    }
+    return 0;
+  }
+
+  if (action === 'pcap') {
+    const file = pos[1] || path.join(store.DATA_DIR, `capture-${Date.now()}.pcap`);
+    const sp = ui.spinner('重启模拟器并开启抓包');
+    const r = await capture.startPcap(file);
+    sp.done();
+    if (!r.ok) {
+      ui.bad(r.error);
+      return 1;
+    }
+    ui.ok(`已开始抓包：${r.file}`);
+    ui.detail('用 Wireshark 打开可以看到所有连接（HTTPS 内容是密文）');
+    ui.detail('停止抓包：apkstart capture off（或 apkstart down）');
+    return 0;
+  }
+
+  if (action === 'off' || action === 'stop') {
+    if (!(await runtime.isRunning()).running) {
+      ui.info('模拟器没在跑');
+      return 0;
+    }
+    const r = await capture.setProxy(serial, false);
+    ui.ok(`代理已关闭（http_proxy = ${r.current}）`);
+    ui.detail('注意：如果是用 pcap 模式抓的，停止后要 apkstart down 才能结束抓包');
+    return 0;
+  }
+
+  if (action === 'root') {
+    const r = await adb.dev(serial, ['root'], { timeout: 20000 });
+    ui.out((r.stdout || r.stderr).trim());
+    await new Promise((res) => setTimeout(res, 2500));
+    const who = await adb.shell(serial, ['id', '-u'], { ignoreError: true });
+    ui.ok(`当前 uid = ${who.trim()}（0 = root）`);
+    return 0;
+  }
+
+  if (action === 'ca') {
+    if (!(await runtime.isRunning()).running) {
+      ui.bad('模拟器没在跑，先 apkstart up');
+      return 1;
+    }
+    const mode = pos[1] || 'user';
+    if (mode === 'system') {
+      const r = await capture.installSystemCA(serial);
+      if (!r.ok) {
+        ui.bad(r.error);
+        if (r.hint) {
+          ui.out('');
+          ui.warn('接下来可以怎么做：');
+          for (const line of r.hint.split('\n')) ui.detail(line);
+        }
+        return 1;
+      }
+      ui.ok(`已装进系统信任库：${r.name}`);
+      ui.detail(r.note || '');
+      return 0;
+    }
+    const r = await capture.installUserCA(serial);
+    if (!r.ok) {
+      ui.bad(r.error);
+      return 1;
+    }
+    ui.ok(`已装成用户 CA：${r.dir}/${r.name}`);
+    ui.warn('注意：targetSdk >= 24 的应用默认**不信任**用户 CA');
+    ui.detail('用 apkstart capture check <apk> 看这个包会不会生效');
+    return 0;
+  }
+
+  if (action === 'check') {
+    const p = pos[1];
+    if (!p) {
+      ui.bad('用法：apkstart capture check <apk>');
+      return 1;
+    }
+    const meta = await apk.analyze(p, { quiet: true });
+    const t = capture.trustAnalysis(meta);
+    ui.title(`${meta.label}（${meta.pkg}）`);
+    ui.out(`  targetSdk   ${meta.targetSdk || '未知'}`);
+    ui.out(`  用户 CA     ${t.userCaWorks === true ? ui.c.green('能抓到') : t.userCaWorks === false ? ui.c.red('抓不到') : ui.c.yellow('要看配置')}`);
+    ui.detail(t.reason);
+    if (t.hint) {
+      ui.out('');
+      for (const line of t.hint.split('\n')) ui.detail(line);
+    }
+    return 0;
+  }
+
+  if (action === 'on' || action === 'proxy') {
+    const mitm = capture.findMitm();
+    if (!mitm) {
+      ui.bad('没有 mitmproxy');
+      ui.detail('brew install mitmproxy');
+      ui.detail('或者先只用 pcap 模式：apkstart capture pcap /tmp/a.pcap');
+      return 1;
+    }
+    if (!(await runtime.isRunning()).running) {
+      ui.bad('模拟器没在跑，先 apkstart up');
+      return 1;
+    }
+    const r = await capture.setProxy(serial, true, Number(flags.port || capture.DEFAULT_PORT));
+    if (!r.ok) {
+      ui.bad('设置代理失败');
+      return 1;
+    }
+    ui.ok(`已让模拟器走代理 ${r.current}`);
+    ui.detail('代理地址 10.0.2.2 是「宿主机」在模拟器里的固定地址');
+    ui.out('');
+    ui.info('现在在另一个终端跑：');
+    ui.detail(`mitmdump -p ${flags.port || capture.DEFAULT_PORT}`);
+    ui.detail('加 -w /tmp/flows.mitm 可以把请求存下来离线看');
+    ui.out('');
+    ui.warn('HTTPS 还需要证书，先跑：apkstart capture ca');
+    return 0;
+  }
+
+  if (action === 'hosts') {
+    const file = pos[1];
+    if (!file || !fs.existsSync(file)) {
+      ui.bad('用法：apkstart capture hosts <pcap 文件>');
+      return 1;
+    }
+    const r = await capture.hostsFromPcap(file);
+    ui.title(`pcap 里的目标（${file}）`);
+    if (!r.sni.length && !r.plainDns.length) {
+      ui.info('没提取到域名。可能：流量很少、或者 DNS 走了 DoT/DoH（加密）');
+    }
+    if (r.plainDns.length) {
+      ui.out('  明文 DNS 查询：');
+      for (const h of r.plainDns) ui.detail(h);
+    }
+    if (r.sni.length) {
+      ui.out('  TLS SNI：');
+      for (const h of r.sni) ui.detail(h);
+    }
+    if (r.httpHosts.length) {
+      ui.out('  明文 HTTP Host：');
+      for (const h of r.httpHosts) ui.detail(h);
+    }
+    if (r.dotOnly) {
+      ui.warn('检测到 DoT/DoH（加密 DNS），所以抓不到明文域名 —— 这是安卓默认行为');
+    }
+    return 0;
+  }
+
+  ui.bad(`不知道 capture ${action}`);
+  ui.out('  apkstart capture status            看状态');
+  ui.out('  apkstart capture check <apk>       看这个包能不能靠用户 CA 抓到');
+  ui.out('  apkstart capture on [--port 8080]  让模拟器走 mitmproxy');
+  ui.out('  apkstart capture ca [system]       装 mitmproxy CA 证书');
+  ui.out('  apkstart capture pcap [file]       用 emulator 自带 tcpdump 抓 pcap');
+  ui.out('  apkstart capture hosts <pcap>      从 pcap 里提取域名（不需要证书）');
+  ui.out('  apkstart capture off               关掉代理');
+  ui.out('  apkstart capture root              adb root（抓系统级信息用）');
+  return 1;
+}
+
+/**
  * 文件关联（双击 .apk 即安装）。
  */
 async function cmdAssoc(flags, pos) {
@@ -516,6 +696,7 @@ function help() {
   settings [键 [值]]           看/改设置
 
   assoc [on|off]               .apk 文件关联（双击 APK 就开始装）
+  capture [子命令]             流量捕获（代理 / CA / pcap）
 
   __open <包名>                内部命令，.app 启动器调用
   __install-file <apk>         内部命令，文件关联的安装器调用
@@ -588,6 +769,9 @@ async function main() {
     case 'assoc':
     case 'association':
       return cmdAssoc(flags, pos);
+    case 'capture':
+    case 'cap':
+      return cmdCapture(flags, pos);
     case '__open':
       return cmdInternalOpen(pos);
     case '__install-file':

@@ -72,6 +72,19 @@ async function bench(opts = {}) {
   const running = await runtime.isRunning();
   if (!running.running) throw new Error('模拟器没在跑，先 apkstart up');
 
+  // ANR / 崩溃弹框是模态窗口，会吃掉所有输入事件，导致「一帧都没采到」。
+  // 先关掉它们的弹出开关，再清掉已经弹出来的（见 test/perf.js 的 clearDialogs）。
+  await adb.shell(serial, ['settings', 'put', 'global', 'hide_error_dialogs', '1'], { ignoreError: true });
+  for (let i = 0; i < 3; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const win = await adb.shell(serial, ['dumpsys', 'window', 'windows'], { ignoreError: true, timeout: 30000 });
+    if (!/Application Not Responding:|Application Error:|isn't responding/i.test(win)) break;
+    // eslint-disable-next-line no-await-in-loop
+    await adb.shell(serial, ['input', 'keyevent', 'KEYCODE_BACK'], { ignoreError: true });
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((r) => setTimeout(r, 600));
+  }
+
   // 「没采到帧」通常是滑动恰好落在动画间隙 / 应用刚切回前台，不是真的崩了。
   // 重试两次再报错，否则一次抖动就会把一整轮测量作废（实测发生过）。
   const attempts = opts.attempts || 3;

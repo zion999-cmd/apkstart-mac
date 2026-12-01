@@ -193,24 +193,38 @@ node test/sweep.js                 # 一次扫一组配置
 | 一直卡、帧率低 | GPU 走了软件渲染 | `adb shell dumpsys SurfaceFlinger \| grep GLES` → 出现 `SwiftShader` 就是软件渲染 |
 | 完全没有加速 | 加速器没生效 | `emulator -accel-check`（退出码 0 = 可用） |
 | 周期性长停顿 | 资源不足：核不够 / 宿主换页 | 看 `SlowDraw` / `MissedVsync` 计数 + 宿主 `vm_stat` |
+| 弹出「无响应」弹框 | guest 内存不够，SystemUI 自己 ANR | 弹框是模态窗口，会吃掉所有输入 —— 见下方「两处测量陷阱」 |
 
-本机实测（Intel i9-9880H / AMD 5500M / macOS 14，3 轮取中位数）：
+本机实测（Intel i9-9880H / AMD 5500M / macOS 14）：
 
 | 配置 | Janky | p50 | p95 | SlowDraw |
 |---|---|---|---|---|
 | avdmanager 默认（4 核 / 16bit / heap 32M） | 17.3% | 22ms | 53ms | 26 |
-| **调优后（8 核 / 32bit / heap 256M）** | **1.7%** | **18ms** | **28ms** | **3** |
+| **调优后（8 核 / 32bit / heap 256M）** | **3.6%** | **22ms** | **34ms** | **5** |
 
-两条实测结论：
+### 两处测量陷阱（都会让你得出错误结论）
+
+**1. ANR 弹框吃掉输入。** SystemUI 在内存紧时 ANR，弹框是模态窗口，滑动完全不生效，
+`gfxinfo` 显示 `Total frames rendered: 0`。第一次做对照就是这么测出「Janky 90%、p50 2350ms」的假数据。
+现在 `bench.js` 会先 `settings put global hide_error_dialogs 1` 并清掉已有弹框。
+
+**2. `loadavg` 不能用来判断「guest 静默了没」。** Android 上它会把大量 D 状态线程算进去，
+实测出现过 `loadavg 5.94` 而 `top` 显示 `792% idle` 的矛盾。用它当判据的后果是
+**永不收敛**（等满超时后在最忙的时候开始测）。现在改用两次采样 `/proc/stat` 算真实 CPU 忙碌率。
+
+另外：**第一轮一定是预热**（实测同一配置三轮依次 18.4% → 13.5% → 8.7%，单调变好），
+现在 `test/perf.js` 会跑一轮预热不计入结果。
+
+### AVD 配置的三个反直觉发现
 
 1. **核数是最大的单点。** `avdmanager` 默认只给 4 核，而 Android 自己就要
    吃掉 SurfaceFlinger + system_server + App UI + RenderThread 好几个线程，
    4 核编不动就排队。给到物理核数后卡顿帧掉了一个数量级。
    （`apkstart tune` 按宿主物理核数自动选，上限 8。）
-2. **加内存反而更卡。** 4G 比 2G 的卡顿率更高 —— 不是 guest 不需要内存，
-   而是宿主空闲内存不够时会把 qemu 的 guest RAM 换出去，一次换页就是几百毫秒的
-   停顿。所以默认保持 2G，宿主内存充裕再自己加。
-3. **`hw.lcd.depth=16` → `32`** 也贡献了一部分（16bit 面板要额外做抖动/转换）。
+2. **`hw.ramSize` 必须写数字。** 写 `4G` 这种带单位的字符串会被 emulator **静默忽略**、
+   回落成默认 2048。我因此一度以为「加到 4G 没用」，实际上根本没生效。
+3. **改内存也会被 `hardware-qemu.ini` 缓存挡住。** 那是 emulator 派生出的「实际生效」配置，
+   只改 `config.ini` 不够，现在 `writeConfig` 两个文件一起改。
 
 ### 开机从 40 秒降到 4.5 秒
 
@@ -225,6 +239,22 @@ node test/sweep.js                 # 一次扫一组配置
 
 > 面板方向切换必须重启模拟器（约 40s 冷启动），这是上游同样付出的代价。
 > 同方向的应用之间切换是秒开（走快照恢复）。
+
+## 抓包
+
+把你 APK 发出的请求（URL / 请求头 / Cookie / Authorization / 请求体 / 响应体）完整打出来。
+
+```bash
+apkstart capture check 你的.apk    # 先看这个包能不能用「用户 CA」抓
+apkstart capture pcap /tmp/a.pcap  # 零安装：emulator 自带 tcpdump
+apkstart capture hosts /tmp/a.pcap # 提取域名
+apkstart capture on                # 让模拟器走 mitmproxy（10.0.2.2:8080）
+apkstart capture ca                # 装 mitmproxy CA
+```
+
+**关键坑**：API 24 起应用默认**不信任用户安装的 CA**，所以「把证书装到用户凭据」
+对 `targetSdk >= 24` 的应用是无效的（设置里显示装好了，抓包还是全 TLS 错误）。
+三条可行路线、各自的取舍、以及 OkHttp3 的 Frida hook 脚本，见 **[docs/network.md](docs/network.md)**。
 
 ## 目录结构
 
@@ -242,14 +272,21 @@ lib/
   appbundle.js        生成 .app（applet / script 两种形态）
   assoc.js            .apk 文件关联（UTI + Launch Services）
   store.js            ~/.apkstart/apps.json
+  gpu.js              宿主 GPU 探测（Vulkan 开关判断用）
+  capture.js          流量捕获（代理 / CA 证书 / pcap / 信任规则分析）
   doctor.js           环境自检
   ops.js              装 / 开 / 卸 / 列（主流程，CLI 和 .app 共用）
   ui.js               终端输出、进度、通知、跑命令
 test/
   run.js              单元测试（不需要模拟器）
   bench.js            性能基准（gfxinfo 帧统计）
+  perf.js             测量骨架（静默等待 / 清 ANR 弹框 / 预热 / 取中位数）
   ab.js / sweep.js    性能 A/B 对照与配置扫描
+  ab-vulkan.js        Vulkan 开关对照
+  ab-ram.js           guest 内存对照
   fixtures/           从源码重建测试 APK 的脚本（aapt2+javac+d8+apksigner）
+docs/
+  network.md          抓包方案（代理 / CA / pcap / Frida）
 ```
 
 数据都放在 `~/.apkstart`（`apps.json` / `icons/` / `logs/`），
