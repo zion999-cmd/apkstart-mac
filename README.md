@@ -47,7 +47,7 @@ apkstart doctor
 前提：**不需要 `npm install`** —— 零第三方依赖，只要 Node ≥ 18 和一套 Android SDK。
 
 ```bash
-cd /Users/bx/Workspace/apkstart-mac
+cd apkstart-mac        # 你 clone 下来的目录
 
 # 0. 自检（先跑这个）—— 会逐项检查 SDK / adb / emulator / avdmanager /
 #    aapt2 / 系统镜像 / HVF 加速 / AVD / sips+iconutil，缺哪项直接告诉你装什么
@@ -81,11 +81,11 @@ node bin/apkstart.js install ~/Downloads/某应用.apk
 
 ```bash
 # 方式一：npm link（全局注册，任意目录可用）
-cd /Users/bx/Workspace/apkstart-mac && npm link
+cd apkstart-mac && npm link
 
 # 方式二：alias（不想动全局）
-# 注意用绝对路径，且要 source 一下
-echo "alias apkstart='node /Users/bx/Workspace/apkstart-mac/bin/apkstart.js'" >> ~/.zshrc
+# 注意用绝对路径（因为 ~/.zshrc 在任意目录下都会生效），且要 source 一下
+echo "alias apkstart='node $(pwd)/bin/apkstart.js'" >> ~/.zshrc
 source ~/.zshrc
 ```
 
