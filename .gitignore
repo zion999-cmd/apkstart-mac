@@ -1,0 +1,10 @@
+# 夹具产物：由 test/fixtures/build-demo-apk.sh 从源码重建，不入库
+test/fixtures/*.apk
+test/fixtures/*.idsig
+
+# 如果哪天真的引了依赖
+node_modules/
+package-lock.json
+
+.DS_Store
+*.log
