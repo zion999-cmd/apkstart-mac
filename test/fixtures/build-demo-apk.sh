@@ -40,16 +40,22 @@ APKSIGNER="$BT/apksigner"
 ANDROID_JAR="$(ls -d "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 [[ -f "$ANDROID_JAR" ]] || { echo "找不到 android.jar" >&2; exit 1; }
 
-# ---- 挑 JDK：优先用 Android Studio 自带的 JBR（对 --release 8 最宽容） ----
-JAVAC=""
+# ---- 挑 JDK ----
+# 顺序：环境变量 JAVAC > Android Studio 自带的 JBR > PATH 里的 javac。
+# 允许覆盖是为了 CI：GitHub 的 macOS runner 没有 Android Studio，
+# 只能靠系统预装的 JDK；出了问题也能手动钉一个特定版本。
+JAVAC="${JAVAC:-}"
 D8="$BT/d8"
 JBR="/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac"
-if [[ -x "$JBR" ]]; then
-  JAVAC="$JBR"
-elif command -v javac >/dev/null 2>&1; then
-  JAVAC="$(command -v javac)"
-else
-  echo "找不到 javac" >&2; exit 1
+if [[ -z "$JAVAC" ]]; then
+  if [[ -x "$JBR" ]]; then
+    JAVAC="$JBR"
+  elif command -v javac >/dev/null 2>&1; then
+    JAVAC="$(command -v javac)"
+  fi
+fi
+if [[ -z "$JAVAC" ]]; then
+  echo "找不到 javac（设 JAVAC=/path/to/javac，或装一个 JDK）" >&2; exit 1
 fi
 
 KEYSTORE="$HOME/.android/debug.keystore"

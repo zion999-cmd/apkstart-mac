@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # 快速反馈：不需要 Android SDK，十几秒出结果。
+  # 覆盖手写的 ZIP / AXML / 文件名 / 图标转换等纯逻辑。
+  unit:
+    name: 单元测试（Node ${{ matrix.node }}）
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # package.json 写的是 engines >= 18，但实际开发和验证都用的 22
+        node: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 这个项目刻意保持零第三方依赖，所以**故意不跑 npm install**。
+      # 若哪天有人加了依赖，这一步会失败 —— 这正是想要的提醒。
+      - name: 确认零依赖
+        run: |
+          node -e '
+            const p = require("./package.json");
+            const deps = Object.keys(p.dependencies || {});
+            const dev = Object.keys(p.devDependencies || {});
+            if (deps.length || dev.length) {
+              console.error("❌ 出现了依赖：", { deps, dev });
+              console.error("   这个项目刻意保持零依赖，请先确认是否真的要引入。");
+              process.exit(1);
+            }
+            console.log("✔ 零第三方依赖");
+          '
+
+      - name: 语法检查
+        run: |
+          set -e
+          fail=0
+          for f in $(git ls-files '*.js'); do
+            if ! node --check "$f"; then echo "❌ $f"; fail=1; fi
+          done
+          [ $fail -eq 0 ] && echo "✔ 全部 JS 语法正确"
+
+      - name: shell 脚本语法
+        run: |
+          bash -n test/fixtures/build-demo-apk.sh && echo "✔ build-demo-apk.sh"
+
+      - name: CLI 能跑起来
+        run: |
+          node bin/apkstart.js version
+          node bin/apkstart.js help > /dev/null
+          echo "✔ CLI 正常"
+
+      - name: 单元测试（没有 APK 时会自动跳过相关用例）
+        run: node test/run.js
+
+  # 完整测试：装 Android build-tools，用真实的
+  # aapt2 → javac → d8 → zipalign → apksigner 现场造 APK，
+  # 再让解析层跑真实数据。比 unit 慢几分钟，但覆盖最有价值的部分。
+  with-fixtures:
+    name: 带真实 APK 的测试
+    runs-on: macos-latest
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/../android-sdk
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/../android-sdk
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # aapt2 / d8 / apksigner 都是 Java 程序；runner 上有预装 JDK
+      - name: 检查 Java
+        run: java -version
+
+      # SDK 有一百多 MB，缓存下来能省掉每次的下载
+      - name: 缓存 Android SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}
+          key: android-sdk-${{ runner.os }}-buildtools34-platform34-cmdline11076708
+
+      - name: 安装 Android build-tools + platform
+        run: |
+          set -e
+          SDK="$ANDROID_HOME"
+          if [ -x "$SDK/build-tools/34.0.0/aapt2" ]; then
+            echo "✔ 缓存命中，跳过安装"
+            exit 0
+          fi
+          mkdir -p "$SDK/cmdline-tools"
+          curl -fsSL -o /tmp/cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d "$SDK/cmdline-tools"
+          # 官方 zip 里目录名就叫 cmdline-tools，sdkmanager 要求 <root>/cmdline-tools/latest
+          mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          export PATH="$SDK/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "build-tools;34.0.0" "platforms;android-34"
+          test -x "$SDK/build-tools/34.0.0/aapt2"
+
+      - name: 把工具链放进 PATH
+        run: |
+          echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+
+      - name: 造测试 APK（竖屏）
+        run: ./test/fixtures/build-demo-apk.sh
+
+      - name: 造横屏 APK（验证 screenOrientation 解析）
+        run: ./test/fixtures/build-demo-apk.sh --landscape
+
+      - name: 解析层测试
+        run: node test/run.js
+
+      # 单独再验一次「两种包方向判定不同」—— 这是项目里唯一真正有技术含量、
+      # 也是最容易回归的一处（曾把 landscape=0 读成 undefined）。
+      - name: 方向识别不回归
+        run: |
+          node -e '
+            const apk = require("./lib/apk");
+            (async () => {
+              const a = await apk.analyze("test/fixtures/demo.apk", { aapt2: false });
+              const b = await apk.analyze("test/fixtures/demo-landscape.apk", { aapt2: false });
+              console.log("竖屏包 →", a.orientation, "/", a.orientationKind);
+              console.log("横屏包 →", b.orientation, "/", b.orientationKind);
+              if (a.orientationKind !== "portrait") throw new Error("竖屏包识别错误");
+              if (b.orientationKind !== "landscape") throw new Error("横屏包识别错误");
+              console.log("✔ 方向识别正确");
+            })().catch((e) => { console.error("❌", e.message); process.exit(1); });
+          '
+
+      # aapt2 路径存在时才走这条路；laebl 是资源引用（@string/app_name）时
+      # 只有 aapt2 能解出真名 —— 这条断言保证了双路径都在工作。
+      - name: 有 aapt2 时 label 应被解开
+        run: |
+          node -e '
+            const apk = require("./lib/apk");
+            (async () => {
+              const withAapt = await apk.analyze("test/fixtures/demo.apk");
+              const noAapt = await apk.analyze("test/fixtures/demo.apk", { aapt2: false });
+              console.log("有 aapt2 →", JSON.stringify(withAapt.label), withAapt.source);
+              console.log("无 aapt2 →", JSON.stringify(noAapt.label), noAapt.source);
+              if (withAapt.label !== "ApkStart Demo") {
+                throw new Error(`aapt2 没能解出资源引用型的 label：${withAapt.label}`);
+              }
+              console.log("✔ 双路径都正常");
+            })().catch((e) => { console.error("❌", e.message); process.exit(1); });
+          '
