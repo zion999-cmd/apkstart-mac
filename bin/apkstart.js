@@ -133,9 +133,11 @@ async function cmdInit(flags) {
 
 async function cmdUp(flags) {
   const sp = ui.spinner('启动模拟器');
+  const t0 = Date.now();
   const r = await runtime.boot({
     cold: Boolean(flags.cold),
     noWindow: Boolean(flags['no-window']),
+    waitNetwork: !flags['no-wait-network'],
     onTick: (m) => sp.set(m),
   });
   if (!r.ok) {
@@ -144,7 +146,22 @@ async function cmdUp(flags) {
     return 1;
   }
   sp.done();
-  ui.ok(r.already ? `模拟器已经在跑（${r.serial}）` : `模拟器起来了，用了 ${(r.ms / 1000).toFixed(1)}s（${r.serial}）`);
+  const total = ((Date.now() - t0) / 1000).toFixed(1);
+  const bootOnly = (r.ms / 1000).toFixed(1);
+  if (r.already) {
+    ui.ok(`模拟器已经在跑（${r.serial}）`);
+  } else {
+    ui.ok(`模拟器起来了（${r.serial}）`);
+    ui.detail(`开机 ${bootOnly}s，总耗时 ${total}s（含等待系统/网络就绪）`);
+  }
+  if (r.wifi) {
+    if (r.wifi.ok) ui.detail(`WiFi  ${r.wifi.ssid}${r.wifi.ip ? ` (${r.wifi.ip})` : ''}`);
+    else ui.warn(`WiFi 未连上：${r.wifi.error}`);
+  }
+  if (r.network) {
+    if (r.network.ok) ui.detail(`网络  可用（${(r.network.ms / 1000).toFixed(1)}s 内就绪）`);
+    else ui.warn(`网络 还没就绪（${r.network.reason || '未知'}）—— 可以用 apkstart up --no-wait-network 跳过等待`);
+  }
   if (r.logFile) ui.detail(`日志：${r.logFile}`);
   return 0;
 }
@@ -380,6 +397,84 @@ async function cmdSettings(flags, pos) {
   store.updateSettings({ [key]: parsed });
   ui.ok(`${key} = ${JSON.stringify(parsed)}`);
   return 0;
+}
+
+/**
+ * 虚拟 WiFi 开关。
+ *
+ * 默认是关的：开启后 WiFi 会成为默认网络，但它没有 DNS，
+ * 应用会表现为「没有网络」（详见 store.js 里 engine.wifi 的注释）。
+ */
+async function cmdWifi(flags, pos) {
+  const action = (pos[0] || 'status').toLowerCase();
+  const settings = store.load().settings;
+  const serial = `emulator-${settings.port}`;
+  const running = (await runtime.isRunning()).running;
+
+  const report = async () => {
+    if (!running) {
+      ui.info('模拟器没在跑');
+      return;
+    }
+    const st = await adb.shell(serial, ['cmd', 'wifi', 'status'], { ignoreError: true });
+    const ip = await adb.shell(serial, ['ip', '-4', 'addr', 'show', 'wlan0'], { ignoreError: true });
+    const def = await adb.shell(serial, ['dumpsys', 'connectivity'], { ignoreError: true, timeout: 30000 });
+    const defId = (/Active default network: (\d+)/.exec(def) || [])[1] || '';
+    let defLine = '';
+    if (defId) {
+      const m = new RegExp(`network\\{${defId}\\}[\\s\\S]{0,2000}?Transports: ([A-Z_&|]+)`).exec(def);
+      defLine = m ? m[1] : '';
+    }
+    ui.out(`  WiFi 状态    ${/Wifi is enabled/i.test(st) ? ui.c.green('已开启') : ui.c.dim('已关闭')}`);
+    ui.out(`  连接        ${/connected to/i.test(st) ? ui.c.green((/connected to "([^"]+)"/.exec(st) || [])[1] || '已连') : ui.c.dim('未连接')}`);
+    ui.out(`  wlan0 IP    ${(/inet\s+(\d+\.\d+\.\d+\.\d+)/.exec(ip) || [])[1] || ui.c.dim('无')}`);
+    ui.out(`  默认网络    ${defLine || ui.c.dim('未知')}`);
+    if (defLine === 'WIFI') {
+      ui.warn('默认网络是 WIFI，而这个虚拟 AP 没有 DNS —— 应用可能表现为「没网」');
+      ui.detail('要恢复：apkstart wifi off');
+    }
+  };
+
+  if (action === 'status') {
+    ui.title('虚拟 WiFi');
+    ui.out(`  设置        engine.wifi = ${settings.engine && settings.engine.wifi ? ui.c.green('true') : ui.c.dim('false')}${(settings.engine || {}).wifi ? '' : '（默认关闭）'}`);
+    await report();
+    return 0;
+  }
+
+  if (action === 'off' || action === 'on') {
+    const on = action === 'on';
+    store.updateSettings({ engine: { wifi: on } });
+    if (running) {
+      // 运行中可以直接切，不需要重启模拟器
+      const sp = ui.spinner(on ? '开启并连接 WiFi' : '关闭 WiFi');
+      if (on) {
+        const r = await runtime.ensureWifi(serial).catch((e) => ({ ok: false, error: e.message }));
+        sp.done();
+        if (!r.ok) {
+          ui.warn(`连接失败：${r.error}`);
+          ui.detail('可能是启动时没带 -feature Wifi（需要 apkstart down && apkstart up）');
+        } else {
+          ui.ok(`已连上 ${r.ssid}${r.ip ? ` (${r.ip})` : ''}`);
+        }
+      } else {
+        await adb.shell(serial, ['svc', 'wifi', 'disable'], { ignoreError: true });
+        sp.done();
+        ui.ok('WiFi 已关闭，网络改走 eth0（CELLULAR）');
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+      await report();
+    } else {
+      ui.ok(`已保存 engine.wifi = ${on}，下次 apkstart up 生效`);
+    }
+    return 0;
+  }
+
+  ui.bad(`不知道 wifi ${action}`);
+  ui.out('  apkstart wifi status   看状态');
+  ui.out('  apkstart wifi on       开虚拟 WiFi（应用能看到 WIFI 传输类型）');
+  ui.out('  apkstart wifi off      关掉，网络改走 eth0（推荐）');
+  return 1;
 }
 
 /**
@@ -677,7 +772,7 @@ function help() {
 
   doctor                       检查环境（先跑这个）
   init [--force] [--image X]   创建专用 AVD（apkstart 专用，不动你已有的 AVD）
-  up [--cold]                  启动模拟器
+  up [--cold] [--no-wait-network]  启动模拟器（默认等到网络就绪）
   down [--force]               关闭模拟器（默认等快照存完，--force 不存）
   tune [--restart]             把性能调优写进 AVD 配置
   status                       看运行时状态
@@ -697,6 +792,7 @@ function help() {
 
   assoc [on|off]               .apk 文件关联（双击 APK 就开始装）
   capture [子命令]             流量捕获（代理 / CA / pcap）
+  wifi [on|off|status]          虚拟 WiFi 开关（默认关）
 
   __open <包名>                内部命令，.app 启动器调用
   __install-file <apk>         内部命令，文件关联的安装器调用
@@ -772,6 +868,8 @@ async function main() {
     case 'capture':
     case 'cap':
       return cmdCapture(flags, pos);
+    case 'wifi':
+      return cmdWifi(flags, pos);
     case '__open':
       return cmdInternalOpen(pos);
     case '__install-file':

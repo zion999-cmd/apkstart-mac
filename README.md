@@ -186,8 +186,9 @@ cat ~/.apkstart/logs/install.log # 双击 .apk 没装成功 → 看这个
 doctor                        环境自检（先跑这个）
 init [--force] [--image X]    创建专用 AVD
 tune [--restart]              把性能调优写进 AVD 配置
-up [--cold]                   启动模拟器
+up [--cold] [--no-wait-network]  启动模拟器（默认等到系统+网络就绪）
 down [--force]                关闭模拟器（默认等快照存完；--force 不存）
+wifi [on|off|status]          虚拟 WiFi（默认关，开了会抢默认网络但没 DNS）
 status                        运行时状态
 
 install <a.apk> [更多.apk]    安装并生成 .app
