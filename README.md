@@ -110,12 +110,26 @@ apkstart tune            # 把性能调优重新写进 AVD
 apkstart assoc on
 ```
 
-装了 [`duti`](https://github.com/agrmohit/duti) 的话会自动设成默认打开方式；没装就手动：
-右键任意 `.apk` → 显示简介 → 打开方式 → 选「ApkStart Installer」→ **全部更改**。
+然后就是**下载 → 双击 → 装好并自动打开**。实测：面板不变 15 秒左右，
+需要切面板（横/竖屏变了）约 70 秒。
 
-> 实现上有个坑：Finder 打开文档走的是 **Apple Event（`odoc`）**，不是命令行参数。
+装了 [`duti`](https://github.com/agrmohit/duti) 才会自动成为**默认**打开方式；
+没装就走手动路径（下面两种都行）：
+
+- 右键任意 `.apk` → 显示简介 → 打开方式 → 选「ApkStart Installer」→ **全部更改**
+- 或直接把 `.apk` **拖到** `~/Applications/ApkStart/ApkStart Installer.app` 图标上
+
+两个实现上的坑（都踩过）：
+
+> **Finder 打开文档走的是 Apple Event（`odoc`）**，不是命令行参数。
 > 用 shell 脚本做可执行文件的 bundle 收不到 `$1`（第一次就是这么做，日志里永远是空路径）。
 > 只有 AppleScript applet 有 `on open (theFiles)` 处理器，所以安装器必须用 `osacompile` 生成。
+
+> **UTI 必须用系统已有的 `public.android-app-package`**，不能自己另造一个。
+macOS 早就把 `.apk` 识别成这个类型了；声明自己的类型会让系统不把你列为候选，
+于是双击永远轮不到你（而 “打开方式” 里也找不到）。
+
+`apkstart assoc status` 可以查当前状态；`assoc off` 会注销并从 Launch Services 撤掉。
 
 ### 模拟器需要手动管吗
 
